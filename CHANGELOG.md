@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file. This project adheres to [Semantic Versioning](http://semver.org/).
 
+## [1.1.0-kagi.5] - 2026-11-30
+
+### Fixed
+- mbox: a body line starting with "From " (such as "From the desk of the editor"), which writers that do not quote body lines leave in place, started a new message, cutting the message in two: the first part lost its remaining lines and the rest became a headerless message the target refuses. A "From " line now starts a message only when it is the first one, when it follows an empty line and has a dated envelope or a header after it, or, with no empty line before it, when a header follows and the envelope is dated or bare ("From -").
+
+### Changed
+- Export: a warning about a message adds its received date, mailbox path and subject (the last two as JSON strings) after the Message-ID and size, so that a message without a Message-ID can be found in the source: `(no message-id, 42.0 KB, received 2019-03-05T09:00:00Z, in "Inbox", subject "Re: invoice")`.
+
 ## [1.1.0-kagi.4] - 2026-11-17
 
 ### Added
