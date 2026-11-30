@@ -215,9 +215,17 @@ impl Attempt {
     }
 }
 
+/// Names a message in a warning so that someone can find it in the source:
+/// its Message-ID, else its date, mailbox and subject. Mailbox and subject are
+/// JSON strings, so a comma or parenthesis in them cannot be mistaken for the
+/// end of the field.
+#[derive(Default)]
 struct BlobHint {
     mid: Option<String>,
     len: Option<u64>,
+    received: Option<String>,
+    mailbox: Option<String>,
+    subject: Option<String>,
 }
 
 impl fmt::Display for BlobHint {
@@ -229,8 +237,63 @@ impl fmt::Display for BlobHint {
         if let Some(len) = self.len {
             write!(f, ", {}", ByteSize(len))?;
         }
+        if let Some(received) = &self.received {
+            write!(f, ", received {received}")?;
+        }
+        if let Some(mailbox) = &self.mailbox {
+            write!(f, ", in {}", Value::from(mailbox.as_str()))?;
+        }
+        if let Some(subject) = &self.subject {
+            write!(f, ", subject {}", Value::from(subject.as_str()))?;
+        }
         Ok(())
     }
+}
+
+/// Longest subject a warning quotes, in characters.
+const HINT_SUBJECT_CHARS: usize = 80;
+
+/// The mailbox's path ("Work/Clients") in the archive.
+fn mailbox_path(store: Store<'_>, id: LocalId) -> Option<String> {
+    let conn = store.connection();
+    let mut names = Vec::new();
+    let mut next = Some(id.get());
+    // A cycle cannot occur (parent_id is a foreign key, ON DELETE RESTRICT),
+    // but a bound costs nothing.
+    while let Some(current) = next.take() {
+        if names.len() == 32 {
+            break;
+        }
+        let (name, parent): (String, Option<i64>) = conn
+            .query_row(
+                "SELECT name, parent_id FROM mailboxes WHERE id = ?1",
+                [current],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok()?;
+        names.push(name);
+        next = parent;
+    }
+    names.reverse();
+    Some(names.join("/"))
+}
+
+/// The message's Subject, if its headers parse and it has one.
+fn blob_subject(store: Store<'_>, blob: BlobId) -> Option<String> {
+    let data: Vec<u8> = store
+        .connection()
+        .query_row(
+            "SELECT data FROM blobs WHERE id = ?1",
+            [blob.get()],
+            |row| row.get(0),
+        )
+        .ok()?;
+    let message = mail_parser::MessageParser::default().parse_headers(&data)?;
+    let subject = message.subject()?.trim();
+    if subject.is_empty() {
+        return None;
+    }
+    Some(subject.chars().take(HINT_SUBJECT_CHARS).collect())
 }
 
 struct SizeNote<'e>(&'e JmapError);
@@ -266,13 +329,23 @@ impl<'r> EmailBatch<'_, '_> {
         (previous / 2).max(1)
     }
 
+    /// Only built for a warning, so the archive lookups cost nothing on the
+    /// way through.
     fn hint(&self, row: &EmailRow) -> BlobHint {
+        let store = self.exporter.store;
         BlobHint {
             mid: EmailIndex::from_json(&row.message_match)
                 .mids
                 .into_iter()
                 .next(),
             len: self.uploader.len(row.blob),
+            received: (!row.received_at.is_empty()).then(|| row.received_at.clone()),
+            mailbox: row
+                .mailboxes
+                .as_slice()
+                .first()
+                .and_then(|id| mailbox_path(store, *id)),
+            subject: blob_subject(store, row.blob),
         }
     }
 
@@ -614,13 +687,22 @@ mod tests {
         let hint = BlobHint {
             mid: Some("a@b".to_owned()),
             len: Some(2048),
+            ..BlobHint::default()
         };
         assert_eq!(hint.to_string(), "message-id <a@b>, 2.0 KB");
-        let bare = BlobHint {
-            mid: None,
-            len: None,
-        };
+        let bare = BlobHint::default();
         assert_eq!(bare.to_string(), "no message-id");
+        let located = BlobHint {
+            len: Some(43_008),
+            received: Some("2019-03-04T10:22:00Z".to_owned()),
+            mailbox: Some("Work/Clients (old)".to_owned()),
+            subject: Some("Re: \"invoice\", March".to_owned()),
+            ..BlobHint::default()
+        };
+        assert_eq!(
+            located.to_string(),
+            r#"no message-id, 42.0 KB, received 2019-03-04T10:22:00Z, in "Work/Clients (old)", subject "Re: \"invoice\", March""#
+        );
         assert!(
             SizeNote(&JmapError::RequestTooLarge)
                 .to_string()
