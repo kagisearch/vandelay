@@ -17,6 +17,9 @@ use crate::sync::dates::{MissingDate, Rfc3339};
 pub struct MessageIterator<T> {
     reader: T,
     message: Option<Message>,
+    /// Whether the line before the current one was empty, as the line before
+    /// an mbox separator is. True at the start of the file.
+    after_blank: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -33,6 +36,7 @@ where
         MessageIterator {
             reader,
             message: None,
+            after_blank: true,
         }
     }
 }
@@ -61,15 +65,19 @@ where
                 Err(e) => return Some(Err(e)),
             }
 
-            if let Some(envelope) = line.strip_prefix(b"From ") {
+            if let Some(envelope) = line.strip_prefix(b"From ")
+                && self.is_separator(envelope)
+            {
                 let finished = self.message.take().map(Ok);
                 self.message = Some(Message::from_envelope(envelope));
+                self.after_blank = false;
                 if finished.is_some() {
                     return finished;
                 }
                 line.clear();
                 continue;
             }
+            self.after_blank = matches!(line.as_slice(), b"\n" | b"\r\n");
 
             if let Some(message) = &mut self.message {
                 match line.split_first() {
@@ -80,6 +88,57 @@ where
                 }
             }
             line.clear();
+        }
+    }
+}
+
+impl<T> MessageIterator<T>
+where
+    T: BufRead,
+{
+    /// Whether a line starting with "From " starts a new message. Writers
+    /// that do not quote body lines (mboxo, mboxcl2) leave "From the desk of
+    /// ..." in a message's text, which is not one: a separator follows an
+    /// empty line and has a date in its envelope or a header after it. One
+    /// with no empty line before it needs a header after it and an envelope
+    /// that is dated or bare.
+    fn is_separator(&mut self, envelope: &[u8]) -> bool {
+        // The first one starts the first message: there is none to belong to.
+        if self.message.is_none() {
+            return true;
+        }
+        let envelope = str::from_utf8(envelope).unwrap_or("");
+        let dated = envelope
+            .split_once(' ')
+            .and_then(|(_, date)| EnvelopeDate::parse(date))
+            .is_some();
+        // "From -" or a bare "From ", as some writers emit, has no date but
+        // no words either, unlike a sentence that starts with "From".
+        let bare = envelope.split_whitespace().nth(1).is_none();
+        let header_next = self.next_line_is_header();
+        if self.after_blank {
+            dated || header_next
+        } else {
+            header_next && (dated || bare)
+        }
+    }
+
+    /// Whether the next line, as far as it is already buffered, is a header
+    /// field ("Name: value"). A line not yet in the buffer counts as one, so
+    /// a separator at a buffer boundary is not missed.
+    fn next_line_is_header(&mut self) -> bool {
+        let Ok(buffered) = self.reader.fill_buf() else {
+            return true;
+        };
+        let Some(end) = buffered.iter().position(|&b| b == b'\n') else {
+            return true;
+        };
+        let line = &buffered[..end];
+        match line.iter().position(|&b| b == b':') {
+            Some(colon) if colon > 0 => line[..colon]
+                .iter()
+                .all(|&b| b.is_ascii_graphic() && b != b':'),
+            _ => false,
         }
     }
 }
@@ -213,6 +272,112 @@ mod tests {
         assert_eq!(m1.contents(), b"Message 1\n\n");
         let m2 = it.next().unwrap().unwrap();
         assert_eq!(m2.internal_date, 1027453163);
+        assert!(it.next().is_none());
+    }
+
+    #[test]
+    fn unquoted_from_lines_in_a_body_stay_in_the_message() {
+        let raw = b"From alice@example.com Mon Mar  4 10:22:00 2019\n\
+            Subject: Notes\n\
+            \n\
+            Hi,\n\
+            \n\
+            From the desk of the editor, here are the notes.\n\
+            From now on we meet on Mondays.\n\
+            \n\
+            From bob@example.com Tue Mar  5 09:00:00 2019\n\
+            Subject: Second\n\
+            \n\
+            Short one.\n";
+        let mut it = MessageIterator::new(&raw[..]);
+        let alice = it.next().unwrap().unwrap();
+        assert_eq!(
+            alice.contents(),
+            b"Subject: Notes\n\nHi,\n\nFrom the desk of the editor, here are the notes.\nFrom now on we meet on Mondays.\n\n"
+        );
+        let bob = it.next().unwrap().unwrap();
+        assert!(bob.contents().starts_with(b"Subject: Second"));
+        assert!(it.next().is_none());
+    }
+
+    #[test]
+    fn separators_without_an_empty_line_before_them_still_split() {
+        let raw = b"From a@b Mon Mar  4 10:22:00 2019\n\
+            Subject: one\n\
+            \n\
+            body one\n\
+            From c@d Tue Mar  5 09:00:00 2019\n\
+            Subject: two\n\
+            \n\
+            body two\n";
+        let mut it = MessageIterator::new(&raw[..]);
+        assert!(
+            it.next()
+                .unwrap()
+                .unwrap()
+                .contents()
+                .starts_with(b"Subject: one")
+        );
+        assert!(
+            it.next()
+                .unwrap()
+                .unwrap()
+                .contents()
+                .starts_with(b"Subject: two")
+        );
+        assert!(it.next().is_none());
+    }
+
+    #[test]
+    fn an_undated_separator_after_an_empty_line_splits_on_the_header_after_it() {
+        let raw = b"From a@b Mon Mar  4 10:22:00 2019\n\
+            Subject: one\n\
+            \n\
+            body one\n\
+            \n\
+            From MAILER-DAEMON\n\
+            Subject: two\n\
+            \n\
+            body two\n";
+        let mut it = MessageIterator::new(&raw[..]);
+        assert!(
+            it.next()
+                .unwrap()
+                .unwrap()
+                .contents()
+                .starts_with(b"Subject: one")
+        );
+        let two = it.next().unwrap().unwrap();
+        assert_eq!(two.internal_date, 0);
+        assert!(two.contents().starts_with(b"Subject: two"));
+        assert!(it.next().is_none());
+    }
+
+    #[test]
+    fn a_bare_separator_right_after_a_mime_boundary_splits() {
+        let raw = b"From - Mon Mar  4 10:22:00 2019\n\
+            Subject: one\n\
+            \n\
+            --b--\n\
+            From -\n\
+            Subject: two\n\
+            \n\
+            body two\n";
+        let mut it = MessageIterator::new(&raw[..]);
+        assert!(
+            it.next()
+                .unwrap()
+                .unwrap()
+                .contents()
+                .starts_with(b"Subject: one")
+        );
+        assert!(
+            it.next()
+                .unwrap()
+                .unwrap()
+                .contents()
+                .starts_with(b"Subject: two")
+        );
         assert!(it.next().is_none());
     }
 
