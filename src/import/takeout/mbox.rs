@@ -20,6 +20,8 @@ pub struct MessageIterator<T> {
     /// Whether the line before the current one was empty, as the line before
     /// an mbox separator is. True at the start of the file.
     after_blank: bool,
+    /// The line after the current one, once `is_separator` had to look at it.
+    peeked: Option<io::Result<Vec<u8>>>,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -37,6 +39,7 @@ where
             reader,
             message: None,
             after_blank: true,
+            peeked: None,
         }
     }
 }
@@ -59,9 +62,9 @@ where
         let mut line = Vec::with_capacity(80);
 
         loop {
-            match self.reader.read_until(b'\n', &mut line) {
-                Ok(0) => return self.message.take().map(Ok),
-                Ok(_) => {}
+            match self.read_line(&mut line) {
+                Ok(()) if line.is_empty() => return self.message.take().map(Ok),
+                Ok(()) => {}
                 Err(e) => return Some(Err(e)),
             }
 
@@ -96,12 +99,24 @@ impl<T> MessageIterator<T>
 where
     T: BufRead,
 {
+    /// Reads the next line into the empty `line`, left empty at the end.
+    fn read_line(&mut self, line: &mut Vec<u8>) -> io::Result<()> {
+        match self.peeked.take() {
+            Some(peeked) => *line = peeked?,
+            None => {
+                self.reader.read_until(b'\n', line)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Whether a line starting with "From " starts a new message. Writers
     /// that do not quote body lines (mboxo, mboxcl2) leave "From the desk of
     /// ..." in a message's text, which is not one: a separator follows an
-    /// empty line and has a date in its envelope or a header after it. One
-    /// with no empty line before it needs a header after it and an envelope
-    /// that is dated or bare.
+    /// empty line and has a date in its envelope. One with no empty line
+    /// before it, or no date that can be read, needs a header after it and an
+    /// envelope that does not read as a sentence: a lone sender, or, after an
+    /// empty line, one with a time of day.
     fn is_separator(&mut self, envelope: &[u8]) -> bool {
         // The first one starts the first message: there is none to belong to.
         if self.message.is_none() {
@@ -112,32 +127,31 @@ where
             .split_once(' ')
             .and_then(|(_, date)| EnvelopeDate::parse(date))
             .is_some();
+        if dated && self.after_blank {
+            return true;
+        }
         // "From -" or a bare "From ", as some writers emit, has no date but
         // no words either, unlike a sentence that starts with "From".
         let bare = envelope.split_whitespace().nth(1).is_none();
-        let header_next = self.next_line_is_header();
-        if self.after_blank {
-            dated || header_next
-        } else {
-            header_next && (dated || bare)
-        }
+        let timed = self.after_blank && EnvelopeDate::has_time_of_day(envelope);
+        (dated || bare || timed) && self.next_line_is_header()
     }
 
-    /// Whether the next line, as far as it is already buffered, is a header
-    /// field ("Name: value"). A line not yet in the buffer counts as one, so
-    /// a separator at a buffer boundary is not missed.
+    /// Whether the next line is a header field ("Name: value"). A link on a
+    /// line of its own ("https://...") is not one.
     fn next_line_is_header(&mut self) -> bool {
-        let Ok(buffered) = self.reader.fill_buf() else {
+        let reader = &mut self.reader;
+        let peeked = self.peeked.get_or_insert_with(|| {
+            let mut line = Vec::with_capacity(80);
+            reader.read_until(b'\n', &mut line).map(|_| line)
+        });
+        let Ok(line) = peeked else {
             return true;
         };
-        let Some(end) = buffered.iter().position(|&b| b == b'\n') else {
-            return true;
-        };
-        let line = &buffered[..end];
         match line.iter().position(|&b| b == b':') {
-            Some(colon) if colon > 0 => line[..colon]
-                .iter()
-                .all(|&b| b.is_ascii_graphic() && b != b':'),
+            Some(colon) if colon > 0 => {
+                line[..colon].iter().all(u8::is_ascii_graphic) && !line[colon..].starts_with(b"://")
+            }
             _ => false,
         }
     }
@@ -208,6 +222,17 @@ impl EnvelopeDate {
         let time = Time::from_hms(hour, minute, second).ok()?;
         let ts = OffsetDateTime::new_in_offset(date, time, offset).unix_timestamp();
         u64::try_from(ts).ok()
+    }
+
+    /// Whether a word after the sender is a time of day ("10:22" or
+    /// "10:22:00"), as in dates written in a form `parse` does not read.
+    fn has_time_of_day(envelope: &str) -> bool {
+        envelope.split_whitespace().skip(1).any(|word| {
+            let mut parts = word.split(':');
+            let two_digits = |p: &str| p.len() == 2 && p.bytes().all(|b| b.is_ascii_digit());
+            let count = parts.clone().count();
+            (2..=3).contains(&count) && parts.all(two_digits)
+        })
     }
 
     fn month(s: &str) -> Option<Month> {
@@ -379,6 +404,65 @@ mod tests {
                 .starts_with(b"Subject: two")
         );
         assert!(it.next().is_none());
+    }
+
+    fn contents_of(raw: &[u8], capacity: usize) -> Vec<Vec<u8>> {
+        MessageIterator::new(BufReader::with_capacity(capacity, raw))
+            .map(|m| m.unwrap().contents().to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn a_from_sentence_followed_by_a_link_or_a_colon_stays_in_the_message() {
+        for body in [
+            "From the release notes\nhttps://example.com/notes/42\n",
+            "From Reddit\nhttps://example.com/r/1\n",
+            "From what I understood\nBudget: 4000 EUR\n",
+        ] {
+            let first = format!("Subject: one\n\nHi,\n\n{body}\nBye.\n\n");
+            let raw = format!(
+                "From a@b Mon Mar  4 10:22:00 2019\n{first}\
+                 From c@d Tue Mar  5 09:00:00 2019\nSubject: two\n\nbody two\n"
+            );
+            let got = contents_of(raw.as_bytes(), 8192);
+            assert_eq!(got.len(), 2, "{body:?}");
+            assert_eq!(got[0], first.as_bytes());
+        }
+    }
+
+    // Where the reader's buffer ends must not decide where a message ends.
+    #[test]
+    fn the_split_does_not_depend_on_the_buffer_size() {
+        let raw = b"From a@b Mon Mar  4 10:22:00 2019\n\
+            Subject: one\n\
+            \n\
+            From the desk of the editor, here are the notes.\n\
+            Nothing special follows.\n\
+            \n\
+            From -\n\
+            Subject: two\n\
+            \n\
+            body two\n";
+        let whole = contents_of(raw, 8192);
+        assert_eq!(whole.len(), 2);
+        for capacity in 1..raw.len() {
+            assert_eq!(contents_of(raw, capacity), whole, "capacity {capacity}");
+        }
+    }
+
+    #[test]
+    fn a_separator_with_an_unreadable_date_still_splits() {
+        for date in [
+            "Mon, 4 Mar 2019 10:22:00 +0000",
+            "Mon Mar  4 10:22:00 CET 2019",
+            "Mon Mar  4 10:22 2019",
+        ] {
+            let raw = format!(
+                "From a@b Mon Mar  4 10:22:00 2019\nSubject: one\n\nbody one\n\n\
+                 From c@d {date}\nSubject: two\n\nbody two\n"
+            );
+            assert_eq!(contents_of(raw.as_bytes(), 8192).len(), 2, "{date}");
+        }
     }
 
     #[test]
